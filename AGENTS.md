@@ -22,3 +22,7 @@ CONTRIBUTING.md has the full rules. The essentials:
 - `ARParam` is an anonymous typedef, so it can't be forward-declared: include `<AR/ar.h>`, never `<AR/param.h>` first (circular include).
 - `ARToolKitNFTCore.cpp` and the KPM detectors build with `-fno-rtti -fno-exceptions`.
 - The `NFTDetector` contract (lifetime, `waitIdle()`, re-entrancy of `markersAdded()`) is documented in `NFTDetector.h` and `NFTTrackingConfig.h`: update it whenever the behaviour changes.
+
+## Claude Code
+- `.claude/settings.json` runs `.claude/hooks/protect-paths.mjs` before every `Edit`, `Write`, `MultiEdit` and `NotebookEdit` call: it refuses changes under `lib/SRC/` and `include/AR/` (the vendored-sources rule above), also from a worktree. It does not see edits made through Bash (`sed -i`, redirections, scripts); the rule applies to those all the same.
+- `/native-tests` (`.claude/skills/native-tests/`) is the way to run the native suite: it builds and runs the five binaries as CI does, in Docker `ubuntu:24.04`, from Git Bash or Linux. Options: `--only <binary>`, `--filter <gtest filter>`, `--clean`.

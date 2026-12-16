@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/protect-paths.mjs\" \"lib/SRC/=AGENTS.md: vendored ARToolKit5 sources\" \"include/AR/=AGENTS.md: vendored ARToolKit5 sources\""
+          }
+        ]
+      }
+    ]
+  }
+}
