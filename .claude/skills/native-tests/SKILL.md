@@ -45,10 +45,13 @@ logs:   <temporary directory>
 result: FAILED: read the binary's log above before drawing a conclusion
 ```
 
-- Exit code 0 and `result: PASSED` only when the build passed and every binary that ran passed.
+- Exit code 0 and `result: PASSED` only when the build passed, every binary that ran
+  passed, and at least one test ran (`no test ran` means the `--filter` matched nothing).
 - The log directory holds `configure.log`, `build.log`, `<binary>.log` (the full gtest
-  output) and `container.log`.
-- A `build FAILED` line means the binaries did not run: read `build.log`.
+  output) and `container.log`. It is kept after the run; delete it when done.
+- A `build FAILED` line means the binaries did not run: read `configure.log`, then `build.log`.
+- `tests/build was configured for <dir>`: a WSL or native build owns `tests/build`.
+  Rerun with `--clean`; the other environment then needs its own clean build.
 
 ## On a failure
 

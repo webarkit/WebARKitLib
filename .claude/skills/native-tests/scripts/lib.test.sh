@@ -113,6 +113,27 @@ only_one_ran() {
   echo "$out"; [ $rc -eq 0 ] && [ "$(echo "$out" | wc -l)" -eq 1 ]
 }
 
+no_test_matched() {
+  local d="$tmp/zero"; build_ok "$d"
+  gtest_pass 0 | put "$d" webarkit_test 0; gtest_pass 0 | put "$d" webarkit_param_test 0
+  out="$(nt_summarize "$d" webarkit_test webarkit_param_test)"; rc=$?
+  echo "$out"; [ $rc -eq 1 ] && echo "$out" | grep -q 'no test ran'
+}
+cache_absent() { nt_check_cache "$tmp/none/CMakeCache.txt"; }
+cache_ours() {
+  mkdir -p "$tmp/c1"; printf 'CMAKE_HOME_DIRECTORY:INTERNAL=/work/tests\n' > "$tmp/c1/CMakeCache.txt"
+  nt_check_cache "$tmp/c1/CMakeCache.txt"
+}
+cache_foreign() {
+  mkdir -p "$tmp/c2"; printf 'CMAKE_HOME_DIRECTORY:INTERNAL=/mnt/d/WebARKitLib/tests\n' > "$tmp/c2/CMakeCache.txt"
+  out="$(nt_check_cache "$tmp/c2/CMakeCache.txt" 2>&1)"; rc=$?
+  echo "$out"; [ $rc -eq 1 ] && echo "$out" | grep -q -- '--clean' && echo "$out" | grep -q '/mnt/d/WebARKitLib/tests'
+}
+
+t "summary: a filter that matched no test -> 1"          no_test_matched
+t "cache: no tests/build yet is fine"                    cache_absent
+t "cache: tests/build configured by this runner is fine" cache_ours
+t "cache: tests/build from another environment -> 1, says --clean" cache_foreign
 t "summary: all five pass -> 0, one line each with counts" all_pass
 t "summary: a failure -> 1, counts, later binaries not run" one_fails
 t "summary: a crash without gtest summary -> 1"           crashed

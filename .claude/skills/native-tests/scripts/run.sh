@@ -18,6 +18,8 @@ if [ -z "$root" ] || [ ! -f "$root/tests/CMakeLists.txt" ] || [ ! -f "$root/test
   exit 2
 fi
 
+if [ "$NT_CLEAN" = 0 ]; then nt_check_cache "$root/tests/build/CMakeCache.txt" || exit 2; fi
+
 # Docker on Windows needs Windows paths (C:/...), not Git Bash ones (/c/...).
 host_path() { if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 
@@ -54,13 +56,15 @@ echo "logs:   $logs_host"
 # Git Bash rewrites arguments that look like POSIX paths, so -w /work would reach Docker as
 # C:/Program Files/Git/work. MSYS_NO_PATHCONV=1 turns that off for this command; the host
 # paths above are already in Windows form. On Linux the variable has no effect.
-MSYS_NO_PATHCONV=1 docker run --rm "${user[@]}" \
+# --init forwards Ctrl-C to the build (bash as PID 1 in the container would ignore it).
+MSYS_NO_PATHCONV=1 docker run --rm --init "${user[@]}" \
   -v "$root_host:/work" -v "$here_host:/native-tests:ro" -v "$logs_host:/logs" -w /work \
   -e NT_RUN="$(nt_selected_binaries | tr '\n' ' ')" -e NT_FILTER="$NT_FILTER" -e NT_CLEAN="$NT_CLEAN" \
   "$image" bash /native-tests/in-container.sh > "$logs/container.log" 2>&1
 docker_rc=$?
 if [ "$docker_rc" != 0 ]; then
-  echo "native-tests: docker run failed (exit $docker_rc), see $logs_host/container.log" >&2
+  echo "native-tests: docker run failed (exit $docker_rc; 137 usually means Docker ran out of memory)." >&2
+  echo "native-tests: see container.log, configure.log and build.log in $logs_host" >&2
   exit 1
 fi
 

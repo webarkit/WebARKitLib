@@ -57,7 +57,7 @@ nt_summarize() {
     printf '%-24s FAILED (exit %s): see configure.log and build.log\n' build "$build_rc"
     return 1
   fi
-  local rc=0 ran=0 stopped=0 b log code total passed failed skipped line
+  local rc=0 ran=0 stopped=0 tests=0 b log code total passed failed skipped line
   for b in "$@"; do
     if [ ! -f "$dir/$b.exit" ]; then
       if [ "$stopped" = 1 ]; then
@@ -75,6 +75,7 @@ nt_summarize() {
       printf '%-24s crashed or did not finish (exit %s): no gtest summary\n' "$b" "$code"
       rc=1; stopped=1; continue
     fi
+    tests=$((tests + total))
     passed="$(sed -nE 's/^\[  PASSED  \] ([0-9]+) tests?\..*/\1/p' "$log" | tail -n 1)"
     failed="$(sed -nE 's/^\[  FAILED  \] ([0-9]+) tests?, listed below:.*/\1/p' "$log" | tail -n 1)"
     skipped="$(sed -nE 's/^\[  SKIPPED \] ([0-9]+) tests?, listed below:.*/\1/p' "$log" | tail -n 1)"
@@ -86,5 +87,23 @@ nt_summarize() {
     echo "$line"
   done
   [ "$ran" -gt 0 ] || rc=1
+  if [ "$ran" -gt 0 ] && [ "$tests" = 0 ]; then
+    echo "no test ran: check the --filter pattern"; rc=1
+  fi
   return "$rc"
+}
+
+# nt_check_cache <tests/build/CMakeCache.txt>
+# The container sees the sources at /work/tests. A tests/build configured elsewhere (WSL,
+# a native Linux build) makes CMake refuse to configure, so say so and how to fix it.
+nt_check_cache() {
+  [ -f "$1" ] || return 0
+  local home
+  home="$(sed -nE 's/^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$/\1/p' "$1" | tr -d '\r')"
+  if [ -n "$home" ] && [ "$home" != /work/tests ]; then
+    echo "native-tests: tests/build was configured for $home, not by this runner (/work/tests)." >&2
+    echo "native-tests: rerun with --clean to rebuild it here (the other environment must then rebuild too)." >&2
+    return 1
+  fi
+  return 0
 }

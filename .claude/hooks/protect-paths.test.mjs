@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide } from './protect-paths.mjs';
+import { decide, normalize } from './protect-paths.mjs';
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'protect-paths.mjs');
 const PREFIXES = ['lib/SRC/=AGENTS.md: vendored ARToolKit5 sources', 'include/AR/=AGENTS.md: vendored ARToolKit5 sources'];
@@ -126,6 +126,38 @@ test('malformed JSON: allows the call and writes a warning (non-blocking exit 1)
   const r = run('{not json');
   assert.equal(r.code, 1);
   assert.match(r.stderr, /protect-paths: warning/);
+});
+
+// Windows path spellings, decided with an injected platform and .git lookup, so they run
+// on any host. The repository root is D:/repo or //server/share/repo.
+const winInput = (p) => ({ cwd: 'D:/', tool_name: 'Edit', tool_input: { file_path: p } });
+const gitAt = (...roots) => (dir) => roots.includes(dir);
+
+test('Windows: UNC paths are matched, not silently allowed', () => {
+  const r = decide(winInput('\\\\server\\share\\repo\\lib\\SRC\\x.c'), PREFIXES, { platform: 'win32', hasGit: gitAt('//server/share/repo') });
+  assert.equal(r.block, true);
+});
+
+test('Windows: \\\\?\\ long paths are matched, drive and UNC forms', () => {
+  const opts = { platform: 'win32', hasGit: gitAt('D:/repo', '//server/share/repo') };
+  assert.equal(decide(winInput('\\\\?\\D:\\repo\\lib\\SRC\\x.c'), PREFIXES, opts).block, true);
+  assert.equal(decide(winInput('\\\\?\\UNC\\server\\share\\repo\\lib\\SRC\\x.c'), PREFIXES, opts).block, true);
+});
+
+test('Windows: trailing dots and spaces in a segment do not bypass the guard', () => {
+  const opts = { platform: 'win32', hasGit: gitAt('D:/repo') };
+  assert.equal(decide(winInput('D:\\repo\\lib\\SRC.\\x.c'), PREFIXES, opts).block, true);
+  assert.equal(decide(winInput('D:\\repo\\lib\\SRC \\x.c'), PREFIXES, opts).block, true);
+});
+
+test('Linux: a trailing dot is part of the name (lib/SRC./ is another directory)', () => {
+  const r = decide({ cwd: '/', tool_name: 'Edit', tool_input: { file_path: '/repo/lib/SRC./x.c' } }, PREFIXES, { platform: 'linux', hasGit: gitAt('/repo') });
+  assert.equal(r.block, false);
+});
+
+test('Git Bash /c/... paths become C:/... on Windows only', () => {
+  assert.equal(normalize('/c/x/y', undefined, 'win32'), 'C:/x/y');
+  assert.equal(normalize('/c/x/y', undefined, 'linux'), '/c/x/y');
 });
 
 test('case folding happens on Windows only (injected platform)', () => {

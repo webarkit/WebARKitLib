@@ -12,6 +12,8 @@
 // with a .git entry (a directory in a main checkout, a file in a worktree or submodule).
 // So a prefix works from a worktree, and a superproject prefix such as
 // emscripten/WebARKitLib/ still matches inside the submodule, which has its own .git.
+// It also means that a prefix applies inside any repository nested in the project, such
+// as a clone or a worktree under .claude/worktrees/.
 //
 // Exit codes, as https://code.claude.com/docs/en/hooks documents them for PreToolUse:
 //   0  allow, silently;
@@ -21,30 +23,37 @@
 //
 // Known limit: the guard only sees the file tools. An edit made through Bash (sed -i,
 // a redirection, a script) is not checked.
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
 
 // Tools that write a file, and the tool_input field that names it. MultiEdit is not in the
 // current documentation; it is kept for older Claude Code versions and reads file_path.
 const PATH_FIELD = { Edit: 'file_path', Write: 'file_path', MultiEdit: 'file_path', NotebookEdit: 'notebook_path' };
 
 // Turns any path spelling into forward slashes, resolved against cwd when relative.
-// A backslash is always taken as a separator, also on Linux.
+// A backslash is always taken as a separator, also on Linux. On Windows it also accepts
+// Git Bash paths (/c/...), \\?\ long paths and UNC paths (kept as //server/share/...),
+// and drops the trailing dots and spaces that Windows ignores in a path segment.
 export function normalize(p, cwd, platform = process.platform) {
+  const win = platform === 'win32';
   let s = String(p).replaceAll('\\', '/');
-  if (platform === 'win32') {
+  if (win) {
+    if (/^\/\/[?.]\/UNC\//i.test(s)) s = `//${s.slice(8)}`; // //?/UNC/server/share/... -> //server/share/...
+    else if (/^\/\/[?.]\//.test(s)) s = s.slice(4); // //?/D:/... -> D:/...
     const m = /^\/([A-Za-z])(\/|$)/.exec(s); // Git Bash style /c/... -> C:/...
     if (m) s = `${m[1].toUpperCase()}:/${s.slice(m[0].length)}`;
   }
+  const unc = win && /^\/\/[^/]/.test(s);
   const isAbs = s.startsWith('/') || /^[A-Za-z]:\//.test(s);
-  if (!isAbs && cwd) s = `${normalize(cwd, undefined, platform).replace(/\/+$/, '')}/${s}`;
+  if (!isAbs && cwd) return normalize(`${normalize(cwd, undefined, platform).replace(/\/+$/, '')}/${s}`, undefined, platform);
   const out = [];
-  for (const seg of s.split('/')) {
+  const keep = unc ? 2 : 1; // segments '..' cannot remove: the root, or server and share
+  for (let seg of (unc ? s.slice(2) : s).split('/')) {
+    if (win && seg !== '.' && seg !== '..') seg = seg.replace(/[. ]+$/, '');
     if (seg === '.' || (seg === '' && out.length > 0)) continue;
-    if (seg === '..') { if (out.length > 1) out.pop(); continue; }
+    if (seg === '..') { if (out.length > keep) out.pop(); continue; }
     out.push(seg);
   }
-  return out.join('/');
+  return (unc ? '//' : '') + out.join('/');
 }
 
 // Parses '<prefix>=<rule source>' arguments.
@@ -62,7 +71,8 @@ export function parsePrefixes(args) {
 function repositoryRoots(file, hasGit) {
   const segs = file.split('/');
   const roots = [];
-  for (let i = segs.length - 1; i >= 1; i--) {
+  const shallowest = file.startsWith('//') ? 4 : 1; // a UNC path's root is //server/share
+  for (let i = segs.length - 1; i >= shallowest; i--) {
     let dir = segs.slice(0, i).join('/');
     if (dir === '') dir = '/';
     else if (/^[A-Za-z]:$/.test(dir)) dir += '/';
@@ -110,14 +120,6 @@ function main() {
   process.exit(0);
 }
 
-// Run main() only when executed as a script, not when the tests import this module.
-function invokedDirectly() {
-  try {
-    const self = fileURLToPath(import.meta.url);
-    const invoked = realpathSync(process.argv[1] ?? '');
-    return process.platform === 'win32' ? self.toLowerCase() === invoked.toLowerCase() : self === invoked;
-  } catch {
-    return false;
-  }
-}
-if (invokedDirectly()) main();
+// Run main() when node runs this file, not when the tests import it. Only the file name is
+// compared, so symlinks, junctions or subst drives cannot turn the guard off silently.
+if (/(^|[\\/])protect-paths\.mjs$/i.test(process.argv[1] ?? '')) main();
