@@ -4,7 +4,14 @@
 #include <WebARKitTrackers/WebARKitOpticalTracking/WebARKitUtils.h>
 #include <WebARKitCamera.h>
 #include <WebARKitTrackers/WebARKitOpticalTracking/WebARKitConfig.h>
+#include <WebARKitPattern.h>
+#include <opencv2/calib3d.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <iostream>
+#include <limits>
 
 class WebARKitEnumTest : public testing::TestWithParam<std::tuple<webarkit::TRACKER_TYPE, webarkit::ColorSpace>> {};
 
@@ -387,4 +394,214 @@ TEST(WebARKitFullResRetryTest, ANewTargetRestartsTheCadence) {
   t.manager.initTracker(t.reference, t.reference.cols, t.reference.rows, webarkit::ColorSpace::GRAY);
   t.feed(frameWithMarker(t.reference, 0.12));  // no pyramid signal: only the cadence decides
   EXPECT_EQ(t.retries(), 2);  // retried at once; without the reset it would still be 1
+}
+
+// WebARKitLib#133: the pose that WebARKitPatternTrackingInfo::cameraPoseFromPoints returns, on
+// input built the way the optical tracker builds it: planar reference points (z = 0, in reference
+// pixels) warped through a homography (TrackingPointSelector::GetTrackedFeaturesWarped). The pose is
+// compared with the true pose; the cases are drawn from a cv::RNG with a fixed seed, so every run is
+// the same.
+namespace {
+
+const cv::Matx33d kPoseK(800, 0, 320, 0, 800, 240, 0, 0, 1);
+constexpr float kRefW = 640.0f;
+constexpr float kRefH = 480.0f;
+constexpr double kNoisePx = 0.7;
+constexpr double kDeg = 3.14159265358979323846 / 180.0;
+
+cv::Matx33d rotX(double a) { return cv::Matx33d(1, 0, 0, 0, std::cos(a), -std::sin(a), 0, std::sin(a), std::cos(a)); }
+cv::Matx33d rotZ(double a) { return cv::Matx33d(std::cos(a), -std::sin(a), 0, std::sin(a), std::cos(a), 0, 0, 0, 1); }
+
+struct PoseError {
+  double rotDeg;    // angle of R * R_true^T
+  double transRel;  // |t - t_true| / |t_true|
+};
+
+// The true pose of one case: the centre of the kRefW x kRefH reference at `distance` in front of the
+// camera, where it projects within +-40 px of the principal point on each axis, turned by a random
+// angle in its own plane and then tilted by `tiltDeg` about the camera x axis, with a random sign.
+// Every random draw is a statement of its own, so the order of the draws, and so the cases, do not
+// depend on the compiler's order of evaluating function arguments.
+struct Scene {
+  cv::Matx33d R;
+  cv::Vec3d t;
+};
+
+Scene randomScene(cv::RNG &rng, double distance, double tiltDeg) {
+  const double sign = rng.uniform(0, 2) == 0 ? -1.0 : 1.0;
+  const double roll = rng.uniform(-180.0, 180.0) * kDeg;
+  const double offsetX = rng.uniform(-40.0, 40.0);
+  const double offsetY = rng.uniform(-40.0, 40.0);
+  Scene s;
+  s.R = rotX(sign * tiltDeg * kDeg) * rotZ(roll);
+  const cv::Vec3d centre(offsetX * distance / kPoseK(0, 0), offsetY * distance / kPoseK(1, 1), distance);
+  s.t = centre - s.R * cv::Vec3d(kRefW / 2, kRefH / 2, 0);
+  return s;
+}
+
+// n random reference points and their projections, with Gaussian noise of kNoisePx.
+void noisyMatches(cv::RNG &rng, const Scene &s, int n, std::vector<cv::Point2f> &ref, std::vector<cv::Point2f> &seen) {
+  for (int i = 0; i < n; i++) {
+    const float px = rng.uniform(0.0f, kRefW);
+    const float py = rng.uniform(0.0f, kRefH);
+    const double noiseX = rng.gaussian(kNoisePx);
+    const double noiseY = rng.gaussian(kNoisePx);
+    const cv::Vec3d x = kPoseK * (s.R * cv::Vec3d(px, py, 0) + s.t);
+    ref.emplace_back(px, py);
+    seen.emplace_back(static_cast<float>(x[0] / x[2] + noiseX), static_cast<float>(x[1] / x[2] + noiseY));
+  }
+}
+
+// Warps `selected` through H, solves the pose and compares it with the scene. `originShift` is
+// subtracted from the object points, as the tracker's _centerOrigin does.
+PoseError solvedPoseError(const Scene &s, const std::vector<cv::Point2f> &selected, const cv::Mat &H,
+                          cv::Point2f originShift) {
+  std::vector<cv::Point2f> imgPts;
+  std::vector<cv::Point3f> objPts;
+  for (const cv::Point2f &p : selected) objPts.emplace_back(p.x - originShift.x, p.y - originShift.y, 0.0f);
+  cv::perspectiveTransform(selected, imgPts, H);
+
+  WebARKitPatternTrackingInfo info;
+  cv::Mat pose;
+  info.cameraPoseFromPoints(pose, objPts, imgPts, cv::Matx33f(kPoseK), cv::Mat::zeros(4, 1, CV_64FC1));
+
+  cv::Matx33d Rest;
+  cv::Vec3d test;
+  for (int r = 0; r < 3; r++) {
+    for (int c = 0; c < 3; c++) Rest(r, c) = info.pose3d.at<double>(r, c);
+    test[r] = info.pose3d.at<double>(r, 3);
+  }
+  // Moving the object origin by o moves the translation by R * o; the rotation stays.
+  const cv::Vec3d tTrue = s.t + s.R * cv::Vec3d(originShift.x, originShift.y, 0);
+  const cv::Matx33d dR = Rest * s.R.t();
+  const double c = std::max(-1.0, std::min(1.0, (cv::trace(dR) - 1.0) / 2.0));
+  return {std::acos(c) / kDeg, cv::norm(test - tTrue) / cv::norm(tTrue)};
+}
+
+// Many points: H fitted to 100 noisy matches (as on a detection frame), then nPoints of those
+// reference points warped through it.
+bool manyMatchesCase(cv::RNG &rng, double distance, double tiltDeg, int nPoints, cv::Point2f originShift,
+                     PoseError &e) {
+  const Scene s = randomScene(rng, distance, tiltDeg);
+  std::vector<cv::Point2f> ref, seen;
+  noisyMatches(rng, s, 100, ref, seen);
+  const cv::Mat H = cv::findHomography(ref, seen, cv::RANSAC, 3);
+
+  std::vector<int> idx(ref.size());
+  for (int i = 0; i < static_cast<int>(idx.size()); i++) idx[i] = i;
+  for (int i = static_cast<int>(idx.size()) - 1; i > 0; i--) std::swap(idx[i], idx[rng.uniform(0, i + 1)]);
+  std::vector<cv::Point2f> selected;
+  for (int i = 0; i < nPoints; i++) selected.push_back(ref[idx[i]]);
+  e = solvedPoseError(s, selected, H, originShift);
+  return true;
+}
+
+// The tracking path: H fitted on the tracked points themselves with RANSAC at ransac_thresh, as
+// updateTrackableHomography -> getHomographyInliers does, then those same points warped through it.
+// The tracker accepts H only with more than 4 inliers, so a case with an empty H or an outlier is
+// skipped. getHomographyInliers' other checks on H (determinant, scale, perspective) are not applied.
+bool trackedPointsCase(cv::RNG &rng, double distance, double tiltDeg, int nPoints, PoseError &e) {
+  const Scene s = randomScene(rng, distance, tiltDeg);
+  std::vector<cv::Point2f> ref, seen;
+  noisyMatches(rng, s, nPoints, ref, seen);
+  cv::Mat inliers;
+  const cv::Mat H = cv::findHomography(ref, seen, cv::RANSAC, ransac_thresh, inliers);
+  if (H.empty() || cv::countNonZero(inliers) < nPoints) return false;
+  e = solvedPoseError(s, ref, H, cv::Point2f(0, 0));
+  return true;
+}
+
+struct PoseStats {
+  double rotMedian, rotP95, shareOver5, transMedian, transP95;
+  int skipped;
+};
+
+double percentile(std::vector<double> v, double q) {
+  if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
+  std::sort(v.begin(), v.end());
+  const size_t k = static_cast<size_t>(std::ceil(q * v.size()));  // nearest rank
+  return v[std::min(v.size() - 1, k == 0 ? 0 : k - 1)];
+}
+
+// Runs `cases` cases from `seed`; the shares are over the cases that were not skipped.
+PoseStats poseStats(const char *name, uint64 seed, int cases, const std::function<bool(cv::RNG &, PoseError &)> &one) {
+  cv::RNG rng(seed);
+  std::vector<double> rot, trans;
+  int over5 = 0, skipped = 0;
+  for (int i = 0; i < cases; i++) {
+    PoseError e;
+    if (!one(rng, e)) {
+      skipped++;
+      continue;
+    }
+    rot.push_back(e.rotDeg);
+    trans.push_back(e.transRel);
+    if (e.rotDeg > 5.0) over5++;
+  }
+  const double share = rot.empty() ? std::numeric_limits<double>::quiet_NaN() : double(over5) / rot.size();
+  const PoseStats s{percentile(rot, 0.5),   percentile(rot, 0.95),  share,
+                    percentile(trans, 0.5), percentile(trans, 0.95), skipped};
+  std::cout << "[ POSE     ] " << name << ": cases=" << cases << " skipped=" << skipped
+            << " rotation median=" << s.rotMedian << " deg p95=" << s.rotP95
+            << " deg share>5deg=" << 100.0 * s.shareOver5 << "% (" << over5 << "/" << rot.size()
+            << ") translation median=" << s.transMedian << " p95=" << s.transP95 << std::endl;
+  return s;
+}
+
+std::function<bool(cv::RNG &, PoseError &)> manyMatches(double distance, double tiltDeg, int nPoints,
+                                                       cv::Point2f originShift = cv::Point2f(0, 0)) {
+  return [=](cv::RNG &rng, PoseError &e) { return manyMatchesCase(rng, distance, tiltDeg, nPoints, originShift, e); };
+}
+
+// ManyPointsMatchTheTruePose: solvePnPRansac at 363a33b, measured on these seeds.
+constexpr double kNearRotMedian = 0.2571, kNearRotP95 = 0.4689, kNearTransMedian = 0.001034, kNearTransP95 = 0.004527;
+constexpr double kFarRotMedian = 3.182, kFarRotP95 = 5.836, kFarTransMedian = 0.006177, kFarTransP95 = 0.01614;
+
+}  // namespace
+
+// Regression guard, not a failing-first test: it passes with solvePnPRansac (before #133) and with
+// plain solvePnP (after), which give the same pose when no point is an outlier. It pins the
+// convention of pose3d (raw OpenCV, object to camera) and its accuracy, with 60 points, the
+// distance 1000 / 25 degrees tilt and 4000 / 10 degrees. The bounds are the values measured with
+// solvePnPRansac at 363a33b times 1.5.
+TEST(WebARKitPoseTest, ManyPointsMatchTheTruePose) {
+  const PoseStats nearScene = poseStats("60 points, 1000 / 25 deg", 133001, 100, manyMatches(1000, 25, 60));
+  EXPECT_LT(nearScene.rotMedian, 1.5 * kNearRotMedian);
+  EXPECT_LT(nearScene.rotP95, 1.5 * kNearRotP95);
+  EXPECT_LT(nearScene.transMedian, 1.5 * kNearTransMedian);
+  EXPECT_LT(nearScene.transP95, 1.5 * kNearTransP95);
+
+  const PoseStats farScene = poseStats("60 points, 4000 / 10 deg", 133002, 100, manyMatches(4000, 10, 60));
+  EXPECT_LT(farScene.rotMedian, 1.5 * kFarRotMedian);
+  EXPECT_LT(farScene.rotP95, 1.5 * kFarRotP95);
+  EXPECT_LT(farScene.transMedian, 1.5 * kFarTransMedian);
+  EXPECT_LT(farScene.transP95, 1.5 * kFarTransP95);
+}
+
+// When optical flow keeps only a few points, the tracker fits H on those points and solves the pose
+// from the same points warped through it: 5 points, the fewest it accepts. solvePnPRansac then runs
+// its minimal-sample path and often returns a wrong pose; plain solvePnP uses all 5 points.
+TEST(WebARKitPoseTest, FewTrackedPointsGiveTheRightPose) {
+  const PoseStats s = poseStats("5 tracked points, 1000 / 25 deg", 133005, 200, [](cv::RNG &rng, PoseError &e) {
+    return trackedPointsCase(rng, 1000, 25, 5, e);
+  });
+  // Most cases must be usable, or the share below says little.
+  EXPECT_LT(s.skipped, 100);
+  // Share of cases more than 5 degrees off, measured on exactly this input (seed 133005, 175 cases
+  // after 25 skipped) with OpenCV 4.12.0: solvePnPRansac 25.1 %, solvePnP ITERATIVE 1.1 %. The bound
+  // is halfway between the two, rounded to the nearest whole percent: 13 %.
+  EXPECT_LE(s.shareOver5, 0.13);
+}
+
+// The tracker's _centerOrigin (#38) subtracts half the reference size from the object points. That
+// must only move the translation by R * (w/2, h/2, 0): the same cases, with and without the shift,
+// give the same rotation errors, and the translation still matches its own true value.
+TEST(WebARKitPoseTest, CenteredOriginOnlyMovesTheTranslation) {
+  const PoseStats raw = poseStats("top-left origin", 133004, 50, manyMatches(1000, 25, 60));
+  const PoseStats centred =
+      poseStats("centred origin", 133004, 50, manyMatches(1000, 25, 60, cv::Point2f(kRefW / 2, kRefH / 2)));
+  EXPECT_NEAR(centred.rotMedian, raw.rotMedian, 0.01);
+  EXPECT_NEAR(centred.rotP95, raw.rotP95, 0.01);
+  EXPECT_LT(centred.transMedian, 0.01);
+  EXPECT_LT(centred.transP95, 0.05);
 }

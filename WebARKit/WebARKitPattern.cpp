@@ -13,7 +13,9 @@ void WebARKitPatternTrackingInfo::cameraPoseFromPoints(cv::Mat& pose, const std:
     cv::Mat rvec = cv::Mat::zeros(3, 1, CV_64FC1); // output rotation vector
     cv::Mat tvec = cv::Mat::zeros(3, 1, CV_64FC1); // output translation vector
 
-    cv::solvePnPRansac(objPts, imgPts, caMatrix, distCoeffs, rvec, tvec);
+    // WebARKitLib#133: the image points are the object points warped by the homography, so RANSAC
+    // has no outlier to reject, and on few points its minimal-sample path makes the pose worse.
+    cv::solvePnP(objPts, imgPts, caMatrix, distCoeffs, rvec, tvec, false, cv::SOLVEPNP_ITERATIVE);
 
     // Assemble pose matrix from rotation and translation vectors.
     cv::Mat rMat;
