@@ -1,9 +1,9 @@
-// Tests for protect-paths.mjs. Run with: node --test .claude/hooks/
+// Tests for protect-paths.mjs. Run with: node --test .claude/hooks/protect-paths.test.mjs
 // Standard library only. The fixtures are built at test time in a temporary directory.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -165,4 +165,65 @@ test('case folding happens on Windows only (injected platform)', () => {
   const input = { cwd: root, tool_name: 'Edit', tool_input: { file_path: file } };
   assert.equal(decide(input, PREFIXES, { platform: 'win32' }).block, true);
   assert.equal(decide(input, PREFIXES, { platform: 'linux' }).block, false);
+});
+
+// Links: the guard also checks the real path, so an alias directory (symlink, junction)
+// that leads into a protected directory does not bypass it. The real path is resolved
+// through an injected realpath, so these cases need no real links.
+const linux = (realpath) => ({ platform: 'linux', hasGit: gitAt('/repo'), realpath });
+const linuxInput = (p) => ({ cwd: '/', tool_name: 'Edit', tool_input: { file_path: p } });
+const missing = (p) => Object.assign(new Error(`ENOENT: no such file or directory, realpath '${p}'`), { code: 'ENOENT' });
+// A fake realpath for a tree where /repo/alias is a link to `target`; `existing` lists the
+// files that exist below the alias.
+function aliasTo(target, existing = []) {
+  return (p) => {
+    if (p === '/repo/alias') return target;
+    if (existing.includes(p)) return p.replace('/repo/alias', target);
+    if (p.startsWith('/repo/alias/')) throw missing(p);
+    return p;
+  };
+}
+
+test('links: an existing protected file reached through an alias directory is blocked', () => {
+  const r = decide(linuxInput('/repo/alias/x.c'), PREFIXES, linux(aliasTo('/repo/lib/SRC', ['/repo/alias/x.c'])));
+  assert.equal(r.block, true);
+  assert.match(r.message, /lib\/SRC\//);
+});
+
+test('links: a new file under a protected directory reached through an alias is blocked', () => {
+  const r = decide(linuxInput('/repo/alias/sub/new.c'), PREFIXES, linux(aliasTo('/repo/lib/SRC')));
+  assert.equal(r.block, true);
+});
+
+test('links: an alias that points outside protected paths stays allowed', () => {
+  const r = decide(linuxInput('/repo/alias/x.c'), PREFIXES, linux(aliasTo('/repo/WebARKit', ['/repo/alias/x.c'])));
+  assert.equal(r.block, false);
+});
+
+test('links: a protected lexical path stays blocked whatever it resolves to', () => {
+  const elsewhere = (p) => p.replace('/repo/lib/SRC', '/elsewhere');
+  assert.equal(decide(linuxInput('/repo/lib/SRC/x.c'), PREFIXES, linux(elsewhere)).block, true);
+});
+
+test('links: realpath throwing falls back to the lexical result, without crashing', () => {
+  const denied = (p) => { throw Object.assign(new Error(`EACCES: permission denied, realpath '${p}'`), { code: 'EACCES' }); };
+  assert.equal(decide(linuxInput('/repo/lib/SRC/x.c'), PREFIXES, linux(denied)).block, true);
+  assert.equal(decide(linuxInput('/repo/alias/x.c'), PREFIXES, linux(denied)).block, false);
+});
+
+test('links: a real directory link into lib/SRC/ is blocked (integration)', (t) => {
+  const linked = join(root, 'linked');
+  mkdirSync(join(linked, '.git'), { recursive: true });
+  mkdirSync(join(linked, 'lib', 'SRC'), { recursive: true });
+  writeFileSync(join(linked, 'lib', 'SRC', 'x.c'), '');
+  try {
+    // 'junction' needs no privilege on Windows; other platforms ignore the type.
+    symlinkSync(join(linked, 'lib', 'SRC'), join(linked, 'alias'), 'junction');
+  } catch (e) {
+    t.skip(`this system refused to create a directory link (${e.code}): ${e.message}`);
+    return;
+  }
+  assert.equal(run(edit(join(linked, 'alias', 'x.c'))).code, 2, 'existing file through the link');
+  assert.equal(run(edit(join(linked, 'alias', 'new.c'))).code, 2, 'new file through the link');
+  assert.equal(run(edit(join(linked, 'other.c'))).code, 0, 'normal file next to the link');
 });
