@@ -1,3 +1,5 @@
 include/AR/config.h
 tests/build
 build
+.claude/settings.local.json
+.claude/worktrees/
